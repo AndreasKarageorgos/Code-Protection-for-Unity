@@ -9,5 +9,7 @@
 *.zip
 *.meta
 export_payload.b64
+*export_payload.b64
 .DS_Store
 Thumbs.db
+*Thumbs.db
