@@ -129,3 +129,4 @@ CodeProtection/
     cp_load_func.txt      replacement metadata load function
     cp_unload_func.txt    replacement metadata unload function
 ```
+![Architecture Diagram](diagram.png)
