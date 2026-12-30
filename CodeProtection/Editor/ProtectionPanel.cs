@@ -5,13 +5,11 @@ using UnityEngine;
 namespace CodeProtection.Editor
 {
     
-    /// Control panel for the asset. Collapsible sections, each with an ON or OFF
-    /// toggle and an info blurb. Window menu: Tools > Code Protection.
     
     public sealed class ProtectionPanel : EditorWindow
     {
         Vector2 _scroll;
-        bool _secMeta = true, _secRandom = true, _secStrings = true, _secAi = true, _secIntegrity = true;
+        bool _secMeta = true, _secRandom = true, _secStrings = true, _secAi = true, _secMaze = true, _secIntegrity = true;
 
         static readonly Color Header   = new Color(0.60f, 0.52f, 0.12f);
         static readonly Color Info     = new Color(0.30f, 0.30f, 0.33f);
@@ -26,7 +24,7 @@ namespace CodeProtection.Editor
             _scroll = EditorGUILayout.BeginScrollView(_scroll);
             EditorGUILayout.Space(6);
 
-            // --- Encrypt global-metadata.dat ---
+            //     Encrypt global metadata.dat    
             _secMeta = Section("Encrypt global-metadata.dat (Beta)",
                 "Encrypt the IL2CPP global-metadata.dat and decrypt it at runtime.",
                 _secMeta, ref s.encryptMetadata);
@@ -34,17 +32,22 @@ namespace CodeProtection.Editor
             {
                 Blurb("Only affects IL2CPP builds (Standalone, iOS). The file holds the structure " +
                       "of your game's metadata; scrambling it blocks casual rippers like Il2CppDumper. " +
-                      "Requires the native decryptor compiled into the IL2CPP runtime. See the README.");
+                      "AES-256, applied automatically and decrypted at runtime by an auto-patched engine.");
                 using (new EditorGUI.DisabledScope(!s.encryptMetadata))
                 {
-                    s.metadataPassphrase = SecretField("Passphrase", s.metadataPassphrase);
-                    Blurb("This passphrase must match CP_METADATA_PASSPHRASE in " +
-                          "Native/metadata_decrypt_patch.cpp. Keep it out of public source control.");
+                    Blurb("One click: a 256-bit AES key is generated for you and the IL2CPP runtime is patched at build time. No files to edit.");
+                    Blurb("IL2CPP only (Standalone, iOS). Mono builds ignore this. The engine is restored right after " +
+                          "each build. No passphrase or .cpp editing needed.");
+                }
+                if (GUILayout.Button("Roll encryption key"))
+                {
+                    ProtectionSettingsEditor.RollMetadataKey(s);
+                    Debug.Log("[CodeProtection] New metadata encryption key generated. Rebuild to apply it.");
                 }
                 EditorGUILayout.Space(4);
             }
 
-            // --- Add Random Code ---
+            //     Add Random Code    
             _secRandom = Section("Add Random Code",
                 "Activate to add random code to your classes.",
                 _secRandom, ref s.addRandomCode);
@@ -66,7 +69,7 @@ namespace CodeProtection.Editor
                 EditorGUILayout.Space(4);
             }
 
-            // --- String Obfuscation ---
+            //     String Obfuscation    
             _secStrings = Section("String Obfuscation",
                 "Encrypt string literals so decompilers do not show them.",
                 _secStrings, ref s.obfuscateStrings);
@@ -83,10 +86,15 @@ namespace CodeProtection.Editor
                     Blurb("Put [DoNotProtect] on code that compares strings by reference or relies on " +
                           "interning. Value comparisons and reflection by name are unaffected.");
                 }
+                if (GUILayout.Button("Roll string obfuscation key"))
+                {
+                    ProtectionSettingsEditor.RollStringKey(s);
+                    Debug.Log("[CodeProtection] New string obfuscation key generated. Rebuild to apply it.");
+                }
                 EditorGUILayout.Space(4);
             }
 
-            // --- AI Confusion ---
+            //     AI Confusion    
             _secAi = Section("AI Confusion",
                 "Plant misleading decoys to derail AI assisted reverse engineering.",
                 _secAi, ref s.aiConfusion);
@@ -107,7 +115,25 @@ namespace CodeProtection.Editor
                 EditorGUILayout.Space(4);
             }
 
-            // --- Code Integrity Check ---
+            //     AI Maze    
+            _secMaze = Section("AI Maze",
+                "Trap AI reverse-engineering in loops that burn tokens.",
+                _secMaze, ref s.aiMaze);
+            if (_secMaze)
+            {
+                Blurb("Generates a large, densely cross-referenced web of inert decoy methods that " +
+                      "call each other in cycles. Nothing ever executes (it sits behind always-false " +
+                      "branches), but an AI tracing the decompiled call graph follows endless dead ends " +
+                      "and burns tokens. Bigger maze = stronger, but larger build.");
+                using (new EditorGUI.DisabledScope(!s.aiMaze))
+                {
+                    s.mazeNodes = EditorGUILayout.IntSlider("Maze nodes", s.mazeNodes, 0, 500);
+                    s.mazeCallsPerNode = EditorGUILayout.IntSlider("Links per node", s.mazeCallsPerNode, 1, 12);
+                }
+                EditorGUILayout.Space(4);
+            }
+
+            //     Code Integrity Check    
             _secIntegrity = Section("Code Integrity Check",
                 "Adds checks that verify your game's files at startup.",
                 _secIntegrity, ref s.codeIntegrityCheck);
@@ -139,6 +165,7 @@ namespace CodeProtection.Editor
                 AssetDatabase.SaveAssets();
                 ProtectionSettingsEditor.WriteIntegritySecret(s);
                 ProtectionSettingsEditor.WriteConfig(s);
+                Debug.Log("[CodeProtection] Settings saved. Unity recompiles if anything changed.");
             }
 
             if (GUILayout.Button("Rotate markers", GUILayout.Height(20)))
@@ -162,7 +189,7 @@ namespace CodeProtection.Editor
             if (GUI.changed) EditorUtility.SetDirty(s);
         }
 
-        // ---- styled widgets ----
+        //      styled widgets     
 
         bool Section(string title, string subtitle, bool expanded, ref bool toggle)
         {

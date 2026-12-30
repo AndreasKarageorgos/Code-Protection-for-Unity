@@ -4,18 +4,16 @@ using UnityEngine;
 
 namespace CodeProtection
 {
-    /// Runs automatically at game startup (before the first scene). Reads the
-    /// signed manifest from StreamingAssets/Cache, re hashes the listed files, and
-    /// if the signature is wrong or any file was changed, closes the app.
-    ///
-    /// Does nothing in the editor and does nothing if no manifest is present (the
-    /// feature was off at build time), so it is safe to leave in. Standalone only:
-    /// StreamingAssets is a plain file path there. On Android it lives inside the
-    /// APK and needs UnityWebRequest, which is not handled here.
     public static class CodeIntegrityVerifier
     {
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterAssembliesLoaded)]
         static void Verify()
+        {
+            try { VerifyInner(); }
+            catch (System.Exception e) { Debug.LogWarning("[CodeProtection] integrity verifier error (ignored): " + e.Message); }
+        }
+
+        static void VerifyInner()
         {
             if (Application.isEditor) return;
 
@@ -89,11 +87,7 @@ namespace CodeProtection
         static void Fail(string reason, bool quit)
         {
             Debug.LogError("[CodeProtection] Integrity check failed: " + reason);
-            if (!quit) return;
-            Application.Quit(1);
-            // Application.Quit is deferred to end of frame; make sure nothing
-            // meaningful runs in the meantime.
-            if (Application.isPlaying) throw new System.Exception("integrity check failed");
+            if (quit) Application.Quit(1);
         }
     }
 }

@@ -1,0 +1,27 @@
+void* il2cpp::vm::MetadataLoader::LoadMetadataFile(const char* fileName)
+{
+    std::string resourcesDirectory = utils::PathUtils::Combine(utils::Runtime::GetDataDir(), utils::StringView<char>("Metadata"));
+    std::string resourceFilePath = utils::PathUtils::Combine(resourcesDirectory, utils::StringView<char>(fileName, strlen(fileName)));
+    int error = 0;
+    os::FileHandle* handle = os::File::Open(resourceFilePath, kFileModeOpen, kFileAccessRead, kFileShareRead, kFileOptionsNone, &error);
+    if (error != 0)
+    {
+        utils::Logging::Write("ERROR: Could not open %s", resourceFilePath.c_str());
+        return NULL;
+    }
+    int64_t cp_length = os::File::GetLength(handle, &error);
+    if (error != 0 || cp_length <= 0) { os::File::Close(handle, &error); return NULL; }
+    uint8_t* fileBuffer = (uint8_t*)malloc((size_t)cp_length);
+    if (!fileBuffer) { os::File::Close(handle, &error); return NULL; }
+    int64_t cp_total = 0;
+    while (cp_total < cp_length)
+    {
+        int cp_n = os::File::Read(handle, (char*)fileBuffer + cp_total, (int)(cp_length - cp_total), &error);
+        if (error != 0 || cp_n <= 0) break;
+        cp_total += cp_n;
+    }
+    os::File::Close(handle, &error);
+    if (cp_total != cp_length) { free(fileBuffer); return NULL; }
+    cp_DecryptMetadata(fileBuffer, (size_t)cp_length);
+    return fileBuffer;
+}

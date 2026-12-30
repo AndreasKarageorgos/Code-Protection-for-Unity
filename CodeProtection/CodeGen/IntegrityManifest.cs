@@ -6,10 +6,6 @@ using System.Text;
 
 namespace CodeProtection
 {
-    /// Shared data model plus hashing and signing helpers for the Code Integrity
-    /// Check. Used by the editor build step (to write the manifest) and by the
-    /// runtime verifier (to check it). Keep this file identical on both sides: it
-    /// is the contract between build and runtime.
     [Serializable]
     public sealed class IntegrityEntry
     {
@@ -27,7 +23,6 @@ namespace CodeProtection
 
         public const string FileName = "integrity.manifest.json";
 
-        /// Deterministic string the signature is computed over.
         public string Canonical()
         {
             var list = new List<IntegrityEntry>(entries ?? Array.Empty<IntegrityEntry>());
@@ -52,7 +47,7 @@ namespace CodeProtection
             return diff == 0;
         }
 
-        // ---- primitives ----
+        //      primitives     
 
         public static string Sha256File(string fullPath)
         {

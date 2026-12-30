@@ -4,14 +4,6 @@ using UnityEngine;
 namespace CodeProtection
 {
     
-    /// Single source of truth for the panel toggles. Stored as an asset so the
-    /// choices survive domain reloads and travel with the project.
-    ///
-    /// This type is pure runtime: it holds no editor calls, so it lives in the
-    /// runtime assembly without pulling UnityEditor into a player build. The asset
-    /// is loaded and created by ProtectionSettingsEditor (Editor assembly). It is
-    /// never placed in Resources and nothing references it at runtime, so it does
-    /// not ship inside the game.
 
     public sealed class ProtectionSettings : ScriptableObject
     {
@@ -23,6 +15,7 @@ namespace CodeProtection
         [Tooltip("Passphrase that derives the keystream. Must match the value " +
                  "compiled into the native decryptor. Keep it out of source control.")]
         public string metadataPassphrase = PlaceholderMetadata;
+        [HideInInspector] public string metadataKeyB64 = "";
 
         [Header("Add Random Code")]
         public bool addRandomCode = false;
@@ -52,6 +45,12 @@ namespace CodeProtection
         [Tooltip("How many decoy methods to put in each decoy class.")]
         [Range(1, 32)] public int decoyMethodsPerClass = 6;
 
+        [Header("AI Maze")]
+        [Tooltip("Dense cyclic web of inert decoy methods so an AI tracing the code loops and burns tokens. Nothing executes.")]
+        public bool aiMaze = false;
+        [Range(0, 500)] public int mazeNodes = 40;
+        [Range(1, 12)] public int mazeCallsPerNode = 4;
+
         [Header("Code Integrity Check (Standalone only)")]
         public bool codeIntegrityCheck = false;
         [Tooltip("Secret used to sign the integrity manifest. Pressing Save writes " +
@@ -62,20 +61,18 @@ namespace CodeProtection
                  "tamper is only logged (useful while testing).")]
         public bool integrityQuitOnTamper = true;
 
-        // ---- Per project randomized markers (hardening) ----
+        //      Per project randomized markers (hardening)     
         // Generated once so the obfuscation does not use fixed, greppable names.
-        // Not meant to be edited by hand. Press "Re-randomize markers" to rotate.
+        // Not meant to be edited by hand. Press "Re randomize markers" to rotate.
         [HideInInspector] public string decoderType = "";
         [HideInInspector] public string decoderMethod = "";
         [HideInInspector] public string fieldPrefix = "";
         [HideInInspector] public string methodPrefix = "";
         [HideInInspector] public int markerSalt = 0;
         [HideInInspector] public string manifestFile = "integrity.manifest.json";
+        [HideInInspector] public string stringKeyB64 = "";
 
         
-        /// Set by ProtectionSettingsEditor once the asset is loaded in the editor.
-        /// Runtime code never needs the settings object, so this stays null in a
-        /// player build.
     
         public static ProtectionSettings Instance { get; set; }
 

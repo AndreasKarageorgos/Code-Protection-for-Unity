@@ -1,0 +1,4 @@
+void il2cpp::vm::MetadataLoader::UnloadMetadataFile(void* fileBuffer)
+{
+    free(fileBuffer);
+}

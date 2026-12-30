@@ -9,22 +9,6 @@ using UnityEngine;
 namespace CodeProtection.Editor
 {
 
-    /// Runs after a player build and applies the passes that must happen on the
-    /// finished build output:
-    ///
-    ///   1. Encrypt global-metadata.dat   (IL2CPP standalone and iOS)
-    ///   2. Code Integrity Check          (standalone, any backend)
-    ///
-    /// Add Random Code and String Obfuscation no longer run here. They happen at
-    /// compile time in the CodeProtection.CodeGen ILPostProcessor, which covers
-    /// both Mono and IL2CPP. This processor still runs last for integrity, so the
-    /// hashes it records match the final shipped bytes (including the compile time
-    /// obfuscation and any metadata encryption).
-    ///
-    /// Metadata encryption alone makes the game fail to boot, because the IL2CPP
-    /// runtime reads the raw file and rejects the scrambled header. It must be
-    /// paired with the native decryptor in Native/metadata_decrypt_patch.cpp
-    /// compiled into the IL2CPP runtime. See the README.
 
     public sealed class MetadataBuildPostProcessor : IPostprocessBuildWithReport
     {
@@ -45,10 +29,15 @@ namespace CodeProtection.Editor
                 if (s.encryptMetadata && scripting == ScriptingImplementation.IL2CPP)
                     RunMetadataEncryption(outputPath, target, s);
 
-                // Integrity hashing must run LAST, after the step above has modified
-                // the files, so the recorded hashes match what ships.
-                if (s.codeIntegrityCheck && IsStandalone(target))
-                    RunIntegrity(outputPath, target, s);
+                // Always clear any stale integrity manifest from the output first, so a
+                // build with the check OFF never ships an old manifest that makes the
+                // verifier fail at launch. Then write a fresh one only when ON.
+                if (IsStandalone(target))
+                {
+                    DeleteIntegrityManifest(outputPath, target);
+                    if (s.codeIntegrityCheck)
+                        RunIntegrity(outputPath, target, s);
+                }
             }
             catch (Exception e)
             {
@@ -56,11 +45,11 @@ namespace CodeProtection.Editor
             }
         }
 
-        // ---- Encrypt global-metadata.dat (IL2CPP) -------------------------
+        //      Encrypt global metadata.dat (IL2CPP)                          
 
         static void RunMetadataEncryption(string outputPath, BuildTarget target, ProtectionSettings s)
         {
-            if (ProtectionSettingsEditor.IsPlaceholder(s.metadataPassphrase))
+            if ((string.IsNullOrEmpty(s.metadataKeyB64) || !MetadataNativePatcher.PatchAppliedThisBuild))
             {
                 Debug.LogWarning("[CodeProtection] Metadata passphrase is still the placeholder. " +
                                  "Open Tools > Code Protection, set or generate a passphrase, and copy " +
@@ -82,8 +71,8 @@ namespace CodeProtection.Editor
             }
 
             byte[] data = File.ReadAllBytes(metaPath);
-            ulong seed = XorKeystream.SeedFromPassphrase(s.metadataPassphrase);
-            XorKeystream.Apply(data, seed);
+            byte[] key = System.Convert.FromBase64String(s.metadataKeyB64);
+            data = CodeProtectionAes.EncryptCtr(data, key);
             File.WriteAllBytes(metaPath, data);
 
             Debug.Log($"[CodeProtection] Encrypted {metaPath} ({data.Length} bytes). " +
@@ -114,7 +103,7 @@ namespace CodeProtection.Editor
             }
         }
 
-        // ---- Code Integrity Check (standalone, any backend) ---------------
+        //      Code Integrity Check (standalone, any backend)                
 
         static bool IsStandalone(BuildTarget t) =>
             t == BuildTarget.StandaloneWindows || t == BuildTarget.StandaloneWindows64 ||
@@ -137,6 +126,20 @@ namespace CodeProtection.Editor
                 default:
                     return null;
             }
+        }
+
+        static void DeleteIntegrityManifest(string outputPath, BuildTarget target)
+        {
+            string root = DataRoot(outputPath, target);
+            if (root == null) return;
+            string cacheDir = Path.Combine(root, "StreamingAssets", "Cache");
+            if (!Directory.Exists(cacheDir)) return;
+            try
+            {
+                foreach (var f in Directory.GetFiles(cacheDir)) File.Delete(f);
+                if (Directory.GetFileSystemEntries(cacheDir).Length == 0) Directory.Delete(cacheDir);
+            }
+            catch { }
         }
 
         static void RunIntegrity(string outputPath, BuildTarget target, ProtectionSettings s)

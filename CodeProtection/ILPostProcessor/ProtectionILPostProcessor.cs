@@ -9,25 +9,6 @@ using Unity.CompilationPipeline.Common.ILPostProcessing;
 
 namespace CodeProtection.CodeGen
 {
-    /// 
-    /// Compile time obfuscator. Unlike a post build DLL rewrite, this runs during
-    /// compilation, before IL2CPP converts the IL to C++, so Add Random Code and
-    /// String Obfuscation take effect on BOTH Mono and IL2CPP builds out of the box.
-    ///
-    /// Safety design, because this runs on every compilation:
-    ///   * It only touches player assemblies (editor and play mode compiles define
-    ///     UNITY_EDITOR and are skipped), so the editor behaves normally and the
-    ///     blast radius is the same as the old post build pass.
-    ///   * It only touches Assembly-CSharp and Assembly-CSharp-firstpass.
-    ///   * It does nothing unless the config file enables a feature, so it is inert
-    ///     until you turn something on in Tools > Code Protection.
-    ///   * Any failure returns the original assembly untouched. It never ships
-    ///     corrupt IL.
-    ///
-    /// Kill switch: if this assembly ever fails to compile on your Unity version,
-    /// delete the CodeProtection/ILPostProcessor folder. The rest of the asset
-    /// keeps working; you only lose the IL2CPP route for these two passes.
-    /// 
     public sealed class ProtectionILPostProcessor : ILPostProcessor
     {
         public override ILPostProcessor GetInstance() => this;
@@ -41,7 +22,7 @@ namespace CodeProtection.CodeGen
             if (defines != null && defines.Contains("UNITY_EDITOR")) return false; // editor / play mode
 
             var cfg = ProtectionConfig.Load();
-            return cfg != null && (cfg.AddRandomCode || cfg.ObfuscateStrings || cfg.AiConfusion);
+            return cfg != null && (cfg.AddRandomCode || cfg.ObfuscateStrings || cfg.AiConfusion || cfg.AiMaze);
         }
 
         public override ILPostProcessResult Process(ICompiledAssembly compiledAssembly)
@@ -55,23 +36,40 @@ namespace CodeProtection.CodeGen
             try
             {
                 byte[] peData = compiledAssembly.InMemoryAssembly.PeData;
+                byte[] pdbData = compiledAssembly.InMemoryAssembly.PdbData;
+                bool hasSymbols = pdbData != null && pdbData.Length > 0;
 
-                using (var resolver = new PostProcessorAssemblyResolver(compiledAssembly))
-                using (var peStream = new MemoryStream(peData))
-                using (var asm = AssemblyDefinition.ReadAssembly(peStream, new ReaderParameters
+                var resolver = new PostProcessorAssemblyResolver(compiledAssembly);
+                var readerParameters = new ReaderParameters
                 {
                     InMemory = true,
-                    ReadSymbols = false,
-                    AssemblyResolver = resolver
-                }))
+                    AssemblyResolver = resolver,
+                    ReadSymbols = hasSymbols,
+                    SymbolStream = hasSymbols ? new MemoryStream(pdbData) : null,
+                    SymbolReaderProvider = hasSymbols ? new PortablePdbReaderProvider() : null
+                };
+
+                using (resolver)
+                using (var peStream = new MemoryStream(peData))
+                using (var asm = AssemblyDefinition.ReadAssembly(peStream, readerParameters))
                 {
                     bool changed = Rewriter.Run(asm.MainModule, cfg);
                     if (!changed) return new ILPostProcessResult(null, messages);
 
                     using (var outPe = new MemoryStream())
+                    using (var outPdb = new MemoryStream())
                     {
-                        asm.Write(outPe, new WriterParameters { WriteSymbols = false });
-                        var result = new InMemoryAssembly(outPe.ToArray(), new byte[0]);
+                        var writerParameters = new WriterParameters
+                        {
+                            WriteSymbols = hasSymbols,
+                            SymbolWriterProvider = hasSymbols ? new PortablePdbWriterProvider() : null,
+                            SymbolStream = hasSymbols ? outPdb : null
+                        };
+                        asm.Write(outPe, writerParameters);
+
+                        var result = new InMemoryAssembly(
+                            outPe.ToArray(),
+                            hasSymbols ? outPdb.ToArray() : null);
                         return new ILPostProcessResult(result, messages);
                     }
                 }
@@ -102,7 +100,7 @@ namespace CodeProtection.CodeGen
         public int JunkMethodsPerType = 4;
         public bool InjectDeadCalls = true;
         public int MinStringLength = 2;
-        public List<string> ExcludeNamespaces = new List<string>();
+        public System.Collections.Generic.List<string> ExcludeNamespaces = new System.Collections.Generic.List<string>();
         public string DecoderType = "CPStrings";
         public string DecoderMethod = "R";
         public string FieldPrefix = "cp_";
@@ -111,80 +109,46 @@ namespace CodeProtection.CodeGen
         public bool AiConfusion;
         public int DecoyClasses = 2;
         public int DecoyMethodsPerClass = 6;
+        public bool AiMaze;
+        public int MazeNodes = 40;
+        public int MazeCallsPerNode = 4;
+        public byte[] StringKey = new byte[0];
 
+        // Settings are compiled into this assembly via ProtectionConfigData
+        // (generated by the editor panel on Save). Because they are part of this
+        // assembly's source, Unity treats a settings change as a change to this
+        // ILPostProcessor and re applies it on the next build automatically. No
+        // external file is read and no manual recompile toggling is needed.
         public static ProtectionConfig Load()
         {
-            try
+            if (!ProtectionConfigData.AddRandomCode &&
+                !ProtectionConfigData.ObfuscateStrings &&
+                !ProtectionConfigData.AiConfusion &&
+                !ProtectionConfigData.AiMaze)
+                return null;
+
+            return new ProtectionConfig
             {
-                string path = FindConfig();
-                if (path == null || !File.Exists(path)) return null;
-
-                var cfg = new ProtectionConfig();
-                foreach (var raw in File.ReadAllLines(path))
-                {
-                    string line = raw.Trim();
-                    if (line.Length == 0 || line[0] == '#') continue;
-                    int eq = line.IndexOf('=');
-                    if (eq <= 0) continue;
-                    string k = line.Substring(0, eq).Trim();
-                    string v = line.Substring(eq + 1).Trim();
-                    switch (k)
-                    {
-                        case "addRandomCode": cfg.AddRandomCode = v == "1"; break;
-                        case "obfuscateStrings": cfg.ObfuscateStrings = v == "1"; break;
-                        case "forceAll": cfg.ForceAll = v == "1"; break;
-                        case "junkMethodsPerType": cfg.JunkMethodsPerType = ParseInt(v, 4); break;
-                        case "injectDeadCalls": cfg.InjectDeadCalls = v == "1"; break;
-                        case "minStringLength": cfg.MinStringLength = ParseInt(v, 2); break;
-                        case "excludeNamespaces": cfg.ExcludeNamespaces = SplitList(v); break;
-                        case "decoderType": if (IsIdent(v)) cfg.DecoderType = v; break;
-                        case "decoderMethod": if (IsIdent(v)) cfg.DecoderMethod = v; break;
-                        case "fieldPrefix": if (IsIdent(v)) cfg.FieldPrefix = v; break;
-                        case "methodPrefix": if (IsIdent(v)) cfg.MethodPrefix = v; break;
-                        case "salt": cfg.Salt = ParseInt(v, 0); break;
-                        case "aiConfusion": cfg.AiConfusion = v == "1"; break;
-                        case "decoyClasses": cfg.DecoyClasses = ParseInt(v, 2); break;
-                        case "decoyMethodsPerClass": cfg.DecoyMethodsPerClass = ParseInt(v, 6); break;
-                    }
-                }
-                return cfg;
-            }
-            catch { return null; }
-        }
-
-        static string FindConfig()
-        {
-            string rel = Path.Combine("ProjectSettings", "CodeProtection.cfg");
-            if (File.Exists(rel)) return rel;
-            try
-            {
-                string abs = Path.Combine(Directory.GetCurrentDirectory(), rel);
-                if (File.Exists(abs)) return abs;
-            }
-            catch { }
-            return null;
-        }
-
-        static int ParseInt(string v, int fallback) => int.TryParse(v, out var r) ? r : fallback;
-
-        static List<string> SplitList(string v)
-        {
-            var list = new List<string>();
-            foreach (var p in v.Split(','))
-            {
-                var t = p.Trim();
-                if (t.Length > 0) list.Add(t);
-            }
-            return list;
-        }
-
-        static bool IsIdent(string s)
-        {
-            if (string.IsNullOrEmpty(s)) return false;
-            if (!(char.IsLetter(s[0]) || s[0] == '_')) return false;
-            foreach (var c in s)
-                if (!(char.IsLetterOrDigit(c) || c == '_')) return false;
-            return true;
+                AddRandomCode = ProtectionConfigData.AddRandomCode,
+                ObfuscateStrings = ProtectionConfigData.ObfuscateStrings,
+                ForceAll = ProtectionConfigData.ForceAll,
+                JunkMethodsPerType = ProtectionConfigData.JunkMethodsPerType,
+                InjectDeadCalls = ProtectionConfigData.InjectDeadCalls,
+                MinStringLength = ProtectionConfigData.MinStringLength,
+                ExcludeNamespaces = new System.Collections.Generic.List<string>(ProtectionConfigData.ExcludeNamespaces),
+                DecoderType = ProtectionConfigData.DecoderType,
+                DecoderMethod = ProtectionConfigData.DecoderMethod,
+                FieldPrefix = ProtectionConfigData.FieldPrefix,
+                MethodPrefix = ProtectionConfigData.MethodPrefix,
+                Salt = ProtectionConfigData.Salt,
+                AiConfusion = ProtectionConfigData.AiConfusion,
+                DecoyClasses = ProtectionConfigData.DecoyClasses,
+                DecoyMethodsPerClass = ProtectionConfigData.DecoyMethodsPerClass,
+                AiMaze = ProtectionConfigData.AiMaze,
+                MazeNodes = ProtectionConfigData.MazeNodes,
+                MazeCallsPerNode = ProtectionConfigData.MazeCallsPerNode,
+                StringKey = ProtectionConfigData.StringKey,
+            };
         }
     }
 
@@ -201,9 +165,12 @@ namespace CodeProtection.CodeGen
 
             var types = new List<TypeDefinition>(module.Types);
 
-            MethodDefinition reveal = null;
-            if (cfg.ObfuscateStrings)
-                reveal = EnsureRevealMethod(module, cfg); // throws on failure -> caught upstream
+            MethodReference vaultGet = null;
+            if (cfg.ObfuscateStrings && cfg.StringKey != null && cfg.StringKey.Length == 32)
+            {
+                try { vaultGet = EnsureStringVaultGet(module); }
+                catch { vaultGet = null; }
+            }
 
             List<MethodDefinition> decoys = null;
             if (cfg.AiConfusion)
@@ -213,17 +180,23 @@ namespace CodeProtection.CodeGen
                 if (decoys != null && decoys.Count > 0) changed = true;
             }
 
+            if (cfg.AiMaze)
+            {
+                try { var mz = BuildMaze(module, cfg, rng); if (mz != null && mz.Count > 0) { if (decoys == null) decoys = new List<MethodDefinition>(); decoys.AddRange(mz); changed = true; } }
+                catch { }
+            }
+
             foreach (var type in types)
             {
                 if (!ShouldProcess(type, cfg)) continue;
                 try
                 {
                     if (cfg.AddRandomCode) { InjectIntoType(module, type, cfg, rng); changed = true; }
-                    if (cfg.ObfuscateStrings && reveal != null)
+                    if (cfg.ObfuscateStrings && vaultGet != null)
                     {
-                        if (ObfuscateStringsInType(type, reveal, rng, cfg)) changed = true;
+                        if (ObfuscateStringsInType(type, vaultGet, cfg)) changed = true;
                     }
-                    if (cfg.AiConfusion && decoys != null && decoys.Count > 0)
+                    if ((cfg.AiConfusion || cfg.AiMaze) && decoys != null && decoys.Count > 0)
                     {
                         if (AnchorDecoys(module, type, decoys, rng)) changed = true;
                     }
@@ -234,7 +207,7 @@ namespace CodeProtection.CodeGen
             return changed;
         }
 
-        // ---- AI Confusion (misleading decoys) ----
+        //      AI Confusion (misleading decoys)     
         //
         // Generates realistically named classes and methods whose bodies are
         // plausible but inert. They are never executed (only referenced from an
@@ -345,6 +318,59 @@ namespace CodeProtection.CodeGen
             il.Emit(OpCodes.Ret);
         }
 
+        static List<MethodDefinition> BuildMaze(ModuleDefinition module, ProtectionConfig cfg, System.Random rng)
+        {
+            int n = Clamp(cfg.MazeNodes, 0, 500);
+            if (n == 0) return null;
+            int calls = Clamp(cfg.MazeCallsPerNode, 1, 12);
+
+            var all = new List<MethodDefinition>();
+            var usedTypeNames = new HashSet<string>();
+            TypeDefinition cur = null;
+            int inCur = 0, perClass = 24;
+            for (int i = 0; i < n; i++)
+            {
+                if (cur == null || inCur >= perClass)
+                {
+                    string ns = DecoyNamespace(rng);
+                    string tn = UniqueName(usedTypeNames, DecoyNouns[rng.Next(DecoyNouns.Length)] + DecoySuffixes[rng.Next(DecoySuffixes.Length)], rng);
+                    cur = new TypeDefinition(ns, tn, TypeAttributes.NotPublic | TypeAttributes.Sealed | TypeAttributes.Abstract | TypeAttributes.Class, module.TypeSystem.Object);
+                    module.Types.Add(cur);
+                    inCur = 0;
+                }
+                var m = new MethodDefinition(DecoyVerbs[rng.Next(DecoyVerbs.Length)] + DecoyNouns[rng.Next(DecoyNouns.Length)] + Hex(rng, 3),
+                    MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig, module.TypeSystem.Int32);
+                m.Parameters.Add(new ParameterDefinition("value", ParameterAttributes.None, module.TypeSystem.Int32));
+                cur.Methods.Add(m);
+                all.Add(m);
+                inCur++;
+            }
+            for (int i = 0; i < all.Count; i++)
+                FillMazeBody(all[i], all, i, calls, rng);
+            return all;
+        }
+
+        static void FillMazeBody(MethodDefinition m, List<MethodDefinition> maze, int index, int calls, System.Random rng)
+        {
+            var il = m.Body.GetILProcessor();
+            il.Emit(OpCodes.Ldarg_0);
+            int count = maze.Count;
+            for (int c = 0; c < calls; c++)
+            {
+                il.Emit(OpCodes.Ldc_I4, rng.Next(1, 4096));
+                switch (rng.Next(4))
+                {
+                    case 0: il.Emit(OpCodes.Add); break;
+                    case 1: il.Emit(OpCodes.Mul); break;
+                    case 2: il.Emit(OpCodes.Xor); break;
+                    default: il.Emit(OpCodes.Or); break;
+                }
+                MethodDefinition target = (c == 0) ? maze[(index + 1) % count] : maze[rng.Next(count)];
+                il.Emit(OpCodes.Call, target);
+            }
+            il.Emit(OpCodes.Ret);
+        }
+
         static bool AnchorDecoys(ModuleDefinition module, TypeDefinition type,
                                  List<MethodDefinition> decoys, System.Random rng)
         {
@@ -426,7 +452,7 @@ namespace CodeProtection.CodeGen
             return HasAttr(type, "ProtectAttribute");
         }
 
-        // ---- Add Random Code ----
+        //      Add Random Code     
 
         static void InjectIntoType(ModuleDefinition module, TypeDefinition type,
                                    ProtectionConfig cfg, System.Random rng)
@@ -502,10 +528,9 @@ namespace CodeProtection.CodeGen
             il.InsertBefore(first, pop);
         }
 
-        // ---- String Obfuscation ----
+        //      String Obfuscation     
 
-        static bool ObfuscateStringsInType(TypeDefinition type, MethodDefinition reveal,
-                                           System.Random rng, ProtectionConfig cfg)
+        static bool ObfuscateStringsInType(TypeDefinition type, MethodReference vaultGet, ProtectionConfig cfg)
         {
             bool changed = false;
             foreach (var method in new List<MethodDefinition>(type.Methods))
@@ -521,17 +546,29 @@ namespace CodeProtection.CodeGen
                     var value = ins.Operand as string;
                     if (string.IsNullOrEmpty(value) || value.Length < cfg.MinStringLength) continue;
 
-                    int key = rng.Next(1, 0x10000);
-                    ins.Operand = EncryptString(value, key, cfg.Salt);
-
-                    var ldKey = il.Create(OpCodes.Ldc_I4, key);
-                    var callReveal = il.Create(OpCodes.Call, reveal);
-                    il.InsertAfter(ins, callReveal);
-                    il.InsertAfter(ins, ldKey);
+                    ins.Operand = CpAesLite.EncryptB64(value, cfg.StringKey);
+                    il.InsertAfter(ins, il.Create(OpCodes.Call, vaultGet));
                     changed = true;
                 }
             }
             return changed;
+        }
+
+        static MethodReference EnsureStringVaultGet(ModuleDefinition module)
+        {
+            AssemblyDefinition cp = null;
+            try { cp = module.AssemblyResolver.Resolve(new AssemblyNameReference("CodeProtection", new Version(0, 0, 0, 0))); }
+            catch { cp = null; }
+            if (cp == null) throw new Exception("cannot resolve CodeProtection assembly");
+
+            var vault = cp.MainModule.GetType("CodeProtection.StringVault");
+            if (vault == null) throw new Exception("cannot find CodeProtection.StringVault");
+
+            foreach (var m in vault.Methods)
+                if (m.Name == "Get" && m.IsStatic && m.Parameters.Count == 1)
+                    return module.ImportReference(m);
+
+            throw new Exception("cannot find StringVault.Get");
         }
 
         static string EncryptString(string s, int key, int salt)
@@ -542,16 +579,6 @@ namespace CodeProtection.CodeGen
             return new string(a);
         }
 
-        /// 
-        /// Emits the decoder into the module and returns it. Equivalent to:
-        ///   static string R(string s, int k) {
-        ///       char[] a = s.ToCharArray();
-        ///       for (int i = 0; i < a.Length; i++)
-        ///           a[i] = (char)((a[i] ^ (k + i + SALT)) & 0xFFFF);
-        ///       return new string(a);
-        ///   }
-        /// The type name, method name, and SALT all vary per project.
-        /// 
         static MethodDefinition EnsureRevealMethod(ModuleDefinition module, ProtectionConfig cfg)
         {
             var strTypeDef = module.TypeSystem.String.Resolve();
@@ -614,7 +641,7 @@ namespace CodeProtection.CodeGen
             il.Append(Instruction.Create(OpCodes.Add));         // a, i, ch, k+i
             il.Append(Instruction.Create(OpCodes.Ldc_I4, cfg.Salt));
             il.Append(Instruction.Create(OpCodes.Add));         // a, i, ch, k+i+salt
-            il.Append(Instruction.Create(OpCodes.Xor));         // a, i, masked-xor
+            il.Append(Instruction.Create(OpCodes.Xor));         // a, i, masked xor
             il.Append(Instruction.Create(OpCodes.Ldc_I4, 0xFFFF));
             il.Append(Instruction.Create(OpCodes.And));
             il.Append(Instruction.Create(OpCodes.Conv_U2));     // a, i, char
@@ -637,7 +664,7 @@ namespace CodeProtection.CodeGen
             return method;
         }
 
-        // ---- helpers ----
+        //      helpers     
 
         static bool HasAttr(TypeDefinition type, string shortName)
         {
@@ -666,6 +693,125 @@ namespace CodeProtection.CodeGen
             int h = 17;
             foreach (char c in name) h = h * 31 + c;
             return h;
+        }
+    }
+
+    // Locks the strings while the project builds. The matching code in the game
+    // unlocks them.
+    internal static class CpAesLite
+    {
+        static readonly byte[] S = {
+0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16 };
+
+        static readonly byte[] Rcon = { 0x8d,0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80,0x1b,0x36 };
+
+        static byte[] KeyExpansion(byte[] key)
+        {
+            byte[] rk = new byte[240];
+            int i;
+            for (i = 0; i < 32; i++) rk[i] = key[i];
+            byte[] t = new byte[4];
+            for (i = 8; i < 60; i++)
+            {
+                int k = (i - 1) * 4;
+                t[0] = rk[k + 0]; t[1] = rk[k + 1]; t[2] = rk[k + 2]; t[3] = rk[k + 3];
+                if (i % 8 == 0)
+                {
+                    byte u = t[0]; t[0] = t[1]; t[1] = t[2]; t[2] = t[3]; t[3] = u;
+                    t[0] = S[t[0]]; t[1] = S[t[1]]; t[2] = S[t[2]]; t[3] = S[t[3]];
+                    t[0] = (byte)(t[0] ^ Rcon[i / 8]);
+                }
+                if (i % 8 == 4) { t[0] = S[t[0]]; t[1] = S[t[1]]; t[2] = S[t[2]]; t[3] = S[t[3]]; }
+                int j = i * 4; k = (i - 8) * 4;
+                rk[j + 0] = (byte)(rk[k + 0] ^ t[0]);
+                rk[j + 1] = (byte)(rk[k + 1] ^ t[1]);
+                rk[j + 2] = (byte)(rk[k + 2] ^ t[2]);
+                rk[j + 3] = (byte)(rk[k + 3] ^ t[3]);
+            }
+            return rk;
+        }
+
+        static byte X(byte x) { return (byte)((x << 1) ^ (((x >> 7) & 1) * 0x1b)); }
+
+        static void Cipher(byte[] st, byte[] rk)
+        {
+            AddRoundKey(0, st, rk);
+            for (int round = 1; ; round++)
+            {
+                for (int k = 0; k < 16; k++) st[k] = S[st[k]];
+                ShiftRows(st);
+                if (round == 14) break;
+                MixColumns(st);
+                AddRoundKey(round, st, rk);
+            }
+            AddRoundKey(14, st, rk);
+        }
+
+        static void AddRoundKey(int round, byte[] st, byte[] rk)
+        {
+            for (int k = 0; k < 16; k++) st[k] ^= rk[round * 16 + k];
+        }
+
+        static void ShiftRows(byte[] s)
+        {
+            byte t;
+            t = s[1]; s[1] = s[5]; s[5] = s[9]; s[9] = s[13]; s[13] = t;
+            t = s[2]; s[2] = s[10]; s[10] = t; t = s[6]; s[6] = s[14]; s[14] = t;
+            t = s[3]; s[3] = s[15]; s[15] = s[11]; s[11] = s[7]; s[7] = t;
+        }
+
+        static void MixColumns(byte[] s)
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                int b = i * 4;
+                byte t = s[b];
+                byte Tmp = (byte)(s[b] ^ s[b + 1] ^ s[b + 2] ^ s[b + 3]);
+                byte Tm;
+                Tm = X((byte)(s[b] ^ s[b + 1])); s[b] ^= (byte)(Tm ^ Tmp);
+                Tm = X((byte)(s[b + 1] ^ s[b + 2])); s[b + 1] ^= (byte)(Tm ^ Tmp);
+                Tm = X((byte)(s[b + 2] ^ s[b + 3])); s[b + 2] ^= (byte)(Tm ^ Tmp);
+                Tm = X((byte)(s[b + 3] ^ t)); s[b + 3] ^= (byte)(Tm ^ Tmp);
+            }
+        }
+
+        public static string EncryptB64(string value, byte[] key)
+        {
+            byte[] plain = System.Text.Encoding.UTF8.GetBytes(value);
+            byte[] iv = Guid.NewGuid().ToByteArray();
+            byte[] rk = KeyExpansion(key);
+            byte[] outFile = new byte[16 + plain.Length];
+            Buffer.BlockCopy(iv, 0, outFile, 0, 16);
+            byte[] counter = (byte[])iv.Clone();
+            byte[] ks = new byte[16];
+            int bi = 16;
+            for (int i = 0; i < plain.Length; i++, bi++)
+            {
+                if (bi == 16)
+                {
+                    Buffer.BlockCopy(counter, 0, ks, 0, 16);
+                    Cipher(ks, rk);
+                    for (int b = 15; b >= 0; b--) { if (counter[b] == 255) { counter[b] = 0; continue; } counter[b]++; break; }
+                    bi = 0;
+                }
+                outFile[16 + i] = (byte)(plain[i] ^ ks[bi]);
+            }
+            return Convert.ToBase64String(outFile);
         }
     }
 

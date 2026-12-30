@@ -7,7 +7,7 @@ It works for both Mono and IL2CPP builds. This Editor assembly no longer uses
 Cecil at all.
 
 The one rule that makes it work
--------------------------------
+===============================
 
 Unity only treats an assembly as a code generation assembly (an
 ILPostProcessor host) when its assembly name BOTH:
@@ -45,7 +45,7 @@ If you see "Mono.Cecil could not be found": install "com.unity.nuget.mono-cecil"
 from Window > Package Manager, then those four appear in the dropdown.
 
 If you see "ILPostProcessor / ICompiledAssembly / Unity could not be found"
---------------------------------------------------------------------------
+==========================================================================
 
 The assembly name lost its "Unity." prefix or its ".CodeGen" suffix. Open the
 asmdef in the Inspector and make sure the Name field is exactly
@@ -53,7 +53,7 @@ asmdef in the Inspector and make sure the Name field is exactly
 namespace does not matter; only the assembly name field does.
 
 Kill switch
------------
+===========
 
 If you cannot get it to compile and want to move on, delete the whole
 CodeProtection/ILPostProcessor folder. The rest of the asset keeps working;
